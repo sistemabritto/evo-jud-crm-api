@@ -193,10 +193,10 @@ RSpec.describe Channel::Whatsapp, type: :model do
   describe '#subscribe webhook override' do
     let(:channel) do
       described_class.new(provider: 'whatsapp_cloud', phone_number: '+5511999990100',
-                          provider_config: { 'api_key' => 'tok', 'waba_id' => 'waba-9',
+                          provider_config: { 'api_key' => 'tok', 'waba_id' => '1029384756',
                                              'webhook_verify_token' => 'vt-1' })
     end
-    let(:subscribe_url) { 'https://graph.facebook.com/v23.0/waba-9/subscribed_apps' }
+    let(:subscribe_url) { 'https://graph.facebook.com/v23.0/1029384756/subscribed_apps' }
 
     around do |example|
       keys = %w[WHATSAPP_WEBHOOK_OVERRIDE WHATSAPP_WEBHOOK_BASE_URL BACKEND_URL]
@@ -235,6 +235,33 @@ RSpec.describe Channel::Whatsapp, type: :model do
       ENV['WHATSAPP_WEBHOOK_BASE_URL'] = 'https://hooks.example.com'
 
       expect(channel.webhook_override_url).to eq('https://hooks.example.com/webhooks/whatsapp/%2B5511999990100')
+    end
+
+    it 'does not subscribe at all when the override is on but cannot be built' do
+      ENV['WHATSAPP_WEBHOOK_OVERRIDE'] = 'true'
+      ENV.delete('WHATSAPP_WEBHOOK_BASE_URL')
+      ENV['BACKEND_URL'] = 'http://insecure.example.com'
+      allow(HTTParty).to receive(:post)
+
+      expect(channel.subscribe).to be(false)
+      expect(HTTParty).not_to have_received(:post)
+    end
+
+    it 'rejects a base URL with query or credentials' do
+      ENV['WHATSAPP_WEBHOOK_OVERRIDE'] = 'true'
+      ENV['WHATSAPP_WEBHOOK_BASE_URL'] = 'https://hooks.example.com/?x=1'
+      expect(channel.webhook_override_url).to be_nil
+
+      ENV['WHATSAPP_WEBHOOK_BASE_URL'] = 'https://user:pass@hooks.example.com'
+      expect(channel.webhook_override_url).to be_nil
+    end
+
+    it 'never puts a non-numeric WABA id in the Graph URL' do
+      channel.provider_config['waba_id'] = '1/../me?x='
+      allow(HTTParty).to receive(:post)
+
+      expect(channel.subscribe).to be(false)
+      expect(HTTParty).not_to have_received(:post)
     end
 
     it 'does not fall back to the app URL when Meta refuses the override' do

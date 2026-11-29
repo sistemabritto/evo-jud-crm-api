@@ -22,10 +22,17 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
 
       Rails.logger.info "WhatsApp authorization ok for WABA #{waba_id} (phone_number_id #{response_data[:phone_number_id]})"
       success_response(data: response_data, message: 'WhatsApp authorization completed successfully')
+    rescue PhoneSelectionError => e
+      Rails.logger.warn "WhatsApp authorization: #{e.message}"
+      error_response(ApiErrorCodes::VALIDATION_ERROR, e.message, status: :unprocessable_entity)
     rescue StandardError => e
       handle_authorization_error(e)
     end
   end
+
+  # The signup session and the WABA must agree on the number; guessing would
+  # bind the inbox (and the one-shot coexistence sync) to the wrong number.
+  class PhoneSelectionError < StandardError; end
 
   private
 
@@ -119,7 +126,8 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
 
     HTTParty.get(
       "https://graph.facebook.com/#{api_version}/#{waba_id}",
-      query: { fields: 'id,name,currency,owner_business_info', access_token: access_token }
+      query: { fields: 'id,name,currency,owner_business_info' },
+      headers: { 'Authorization' => "Bearer #{access_token}" }
     )
   end
 
@@ -128,7 +136,8 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
 
     HTTParty.get(
       "https://graph.facebook.com/#{api_version}/#{waba_id}/phone_numbers",
-      query: { fields: phone_number_fields, access_token: access_token }
+      query: { fields: phone_number_fields, limit: 100 },
+      headers: { 'Authorization' => "Bearer #{access_token}" }
     )
   end
 
@@ -163,12 +172,21 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
     }
   end
 
-  # Prefer the number the signup session reported; a WABA can hold several.
+  # Use the number the signup session reported. Without it, accept only a
+  # WABA with a single number.
   def select_phone(phones_data)
     phones = Array(phones_data)
-    return phones.first if requested_phone_number_id.blank?
+    raise PhoneSelectionError, 'A conta do WhatsApp não tem número' if phones.empty?
 
-    phones.find { |phone| phone['id'].to_s == requested_phone_number_id.to_s } || phones.first
+    if requested_phone_number_id.present?
+      phone = phones.find { |item| item['id'].to_s == requested_phone_number_id.to_s }
+      raise PhoneSelectionError, 'O número escolhido na Meta não pertence a esta conta do WhatsApp' unless phone
+
+      return phone
+    end
+    return phones.first if phones.one?
+
+    raise PhoneSelectionError, 'A conta do WhatsApp tem mais de um número; conecte de novo escolhendo o número'
   end
 
   def handle_authorization_error(error)

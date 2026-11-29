@@ -34,14 +34,21 @@ RSpec.describe Api::V1::Whatsapp::AuthorizationsController, type: :controller do
   describe '#build_response_data' do
     it 'falls back to the WABA owner business when business_account_id is missing' do
       use_params(code: 'c', waba_id: 'w')
-      data = controller_instance.send(:build_response_data, 'tok', business_data, phones_data)
+      data = controller_instance.send(:build_response_data, 'tok', business_data, phones_data.first(1))
 
       expect(data[:business_account_id]).to eq('biz-777')
       expect(data[:phone_number_id]).to eq('pn-1')
     end
 
+    it 'refuses to guess when the WABA has several numbers and the session sent none' do
+      use_params(code: 'c', waba_id: 'w')
+
+      expect { controller_instance.send(:build_response_data, 'tok', business_data, phones_data) }
+        .to raise_error(described_class::PhoneSelectionError)
+    end
+
     it 'keeps the business_account_id sent by the client' do
-      use_params(code: 'c', waba_id: 'w', business_account_id: 'biz-client')
+      use_params(code: 'c', waba_id: 'w', business_account_id: 'biz-client', phone_number_id: 'pn-1')
       data = controller_instance.send(:build_response_data, 'tok', business_data, phones_data)
 
       expect(data[:business_account_id]).to eq('biz-client')
@@ -55,11 +62,11 @@ RSpec.describe Api::V1::Whatsapp::AuthorizationsController, type: :controller do
       expect(data[:phone_number]).to eq('+55 11 90000-0002')
     end
 
-    it 'falls back to the first number when the reported one is not in the WABA' do
+    it 'refuses a reported number that is not in the WABA' do
       use_params(code: 'c', waba_id: 'w', phone_number_id: 'pn-x')
-      data = controller_instance.send(:build_response_data, 'tok', business_data, phones_data)
 
-      expect(data[:phone_number_id]).to eq('pn-1')
+      expect { controller_instance.send(:build_response_data, 'tok', business_data, phones_data) }
+        .to raise_error(described_class::PhoneSelectionError)
     end
   end
 
@@ -73,6 +80,21 @@ RSpec.describe Api::V1::Whatsapp::AuthorizationsController, type: :controller do
 
       expect(Rails.logger).not_to have_received(:info).with(/SECRET/)
       expect(Rails.logger).not_to have_received(:error)
+    end
+  end
+
+  describe 'Graph API calls' do
+    it 'sends the token in the Authorization header, not in the URL, and asks for every number' do
+      use_params(code: 'c', waba_id: '123')
+      allow(HTTParty).to receive(:get)
+
+      controller_instance.send(:fetch_phone_numbers_data, 'tok')
+
+      expect(HTTParty).to have_received(:get).with(
+        a_string_ending_with('/123/phone_numbers'),
+        hash_including(query: hash_including(limit: 100), headers: { 'Authorization' => 'Bearer tok' })
+      )
+      expect(HTTParty).not_to have_received(:get).with(anything, hash_including(query: hash_including(:access_token)))
     end
   end
 end
