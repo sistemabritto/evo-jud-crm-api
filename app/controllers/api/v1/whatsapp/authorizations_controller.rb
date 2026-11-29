@@ -11,7 +11,7 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
   
 
   def create
-    Rails.logger.info "WhatsApp authorization controller called with params: #{params.inspect}"
+    Rails.logger.info "WhatsApp authorization called for WABA #{waba_id.inspect}"
 
     return render_missing_params_error unless valid_params?
 
@@ -20,7 +20,7 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
       business_data, phones_data = fetch_business_and_phone_data(access_token)
       response_data = build_response_data(access_token, business_data, phones_data)
 
-      Rails.logger.info "Sending successful response with data: #{response_data.inspect}"
+      Rails.logger.info "WhatsApp authorization ok for WABA #{waba_id} (phone_number_id #{response_data[:phone_number_id]})"
       success_response(data: response_data, message: 'WhatsApp authorization completed successfully')
     rescue StandardError => e
       handle_authorization_error(e)
@@ -33,8 +33,15 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
     required_params.all?(&:present?)
   end
 
+  # Embedded Signup v4 coexistence (FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING)
+  # may send only waba_id, so business_account_id is optional and falls back
+  # to the WABA's owner_business_info.
   def required_params
-    [authorization_code, business_account_id, waba_id]
+    [authorization_code, waba_id]
+  end
+
+  def requested_phone_number_id
+    @requested_phone_number_id ||= params[:phone_number_id].presence
   end
 
   def authorization_code
@@ -93,8 +100,9 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
   end
 
   def log_token_response(response)
+    # Never log the body: on success it carries the access token.
     Rails.logger.info "Facebook token response status: #{response.code}"
-    Rails.logger.info "Facebook token response body: #{response.body}"
+    Rails.logger.error "Facebook token exchange failed: #{response.body}" unless response.success?
   end
 
   def fetch_business_and_phone_data(access_token)
@@ -143,17 +151,24 @@ class Api::V1::Whatsapp::AuthorizationsController < Api::V1::BaseController
   end
 
   def build_response_data(access_token, business_data, phones_data)
-    first_phone = phones_data&.first
-    Rails.logger.info 'Preparing response data...'
+    phone = select_phone(phones_data)
 
     {
       access_token: access_token,
-      business_account_id: business_account_id,
+      business_account_id: business_account_id.presence || business_data.dig('owner_business_info', 'id').to_s,
       waba_id: waba_id,
       inbox_name: business_data['name'] || 'WhatsApp Business',
-      phone_number: first_phone ? first_phone['display_phone_number'] : '',
-      phone_number_id: first_phone ? first_phone['id'] : ''
+      phone_number: phone ? phone['display_phone_number'] : '',
+      phone_number_id: phone ? phone['id'] : ''
     }
+  end
+
+  # Prefer the number the signup session reported; a WABA can hold several.
+  def select_phone(phones_data)
+    phones = Array(phones_data)
+    return phones.first if requested_phone_number_id.blank?
+
+    phones.find { |phone| phone['id'].to_s == requested_phone_number_id.to_s } || phones.first
   end
 
   def handle_authorization_error(error)

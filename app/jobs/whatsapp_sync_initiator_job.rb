@@ -247,9 +247,15 @@ class WhatsappSyncInitiatorJob < ApplicationJob
       provider_config.dig('setup_actions', 'register_phone_number') == false
   end
 
+  # Channels from Embedded Signup store the token as access_token; channels
+  # created from the inbox form store it only as api_key.
+  def meta_access_token(channel)
+    channel.provider_config['access_token'].presence || channel.provider_config['api_key']
+  end
+
   def register_phone_number(channel)
     phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['business_account_id']
+    access_token = meta_access_token(channel)
 
     Rails.logger.info "[WHATSAPP] Registering phone number for channel #{channel.phone_number}"
 
@@ -273,35 +279,19 @@ class WhatsappSyncInitiatorJob < ApplicationJob
     end
   end
 
+  # Same call the channel makes on create, so a per-WABA callback override
+  # (WHATSAPP_WEBHOOK_OVERRIDE) is kept instead of being reset to the app URL.
+  # The webhook fields are chosen on the app (App Dashboard > WhatsApp >
+  # Configuration): messages, account_update, history, smb_app_state_sync,
+  # smb_message_echoes.
   def configure_webhook_subscription(channel)
-    business_account_id = channel.provider_config['business_account_id']
-    access_token = channel.provider_config['access_token']
-    webhook_fields = %w[messages smb_app_state_sync smb_message_echoes]
-
-    Rails.logger.info "[WHATSAPP] Configuring webhook subscription with fields: #{webhook_fields}"
-
-    response = HTTParty.post(
-      "https://graph.facebook.com/v23.0/#{business_account_id}/subscribed_apps",
-      headers: {
-        'Authorization' => "Bearer #{access_token}",
-        'Content-Type' => 'application/json'
-      },
-      body: {
-        subscribed_fields: webhook_fields
-      }.to_json,
-      timeout: 30
-    )
-
-    if response.success?
-      Rails.logger.info '[WHATSAPP] Webhook subscription configured successfully'
-    else
-      Rails.logger.warn "[WHATSAPP] Webhook subscription failed: #{response.body}"
-    end
+    Rails.logger.info "[WHATSAPP] Subscribing app to WABA #{channel.provider_config['waba_id']}"
+    channel.subscribe
   end
 
   def sync_contacts(channel)
     phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['access_token']
+    access_token = meta_access_token(channel)
 
     Rails.logger.info "[WHATSAPP] Requesting contact sync for channel #{channel.phone_number}"
 
@@ -327,7 +317,7 @@ class WhatsappSyncInitiatorJob < ApplicationJob
 
   def request_conversation_history_sync(channel)
     phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['access_token']
+    access_token = meta_access_token(channel)
 
     Rails.logger.info "[WHATSAPP] Requesting conversation history sync for channel #{channel.phone_number}"
 

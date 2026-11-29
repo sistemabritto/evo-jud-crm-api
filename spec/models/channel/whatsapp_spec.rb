@@ -189,4 +189,61 @@ RSpec.describe Channel::Whatsapp, type: :model do
       expect(channel).to be_valid
     end
   end
+
+  describe '#subscribe webhook override' do
+    let(:channel) do
+      described_class.new(provider: 'whatsapp_cloud', phone_number: '+5511999990100',
+                          provider_config: { 'api_key' => 'tok', 'waba_id' => 'waba-9',
+                                             'webhook_verify_token' => 'vt-1' })
+    end
+    let(:subscribe_url) { 'https://graph.facebook.com/v23.0/waba-9/subscribed_apps' }
+
+    around do |example|
+      keys = %w[WHATSAPP_WEBHOOK_OVERRIDE WHATSAPP_WEBHOOK_BASE_URL BACKEND_URL]
+      saved = keys.index_with { |k| ENV.fetch(k, nil) }
+      example.run
+    ensure
+      saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    end
+
+    before { allow(MetaBaseUrl).to receive(:enabled?).and_return(false) }
+
+    it 'keeps the app callback URL when the override is off' do
+      ENV.delete('WHATSAPP_WEBHOOK_OVERRIDE')
+      stub = stub_request(:post, subscribe_url).with(body: '{}').to_return(status: 200, body: '{"success":true}')
+
+      channel.subscribe
+
+      expect(stub).to have_been_requested
+    end
+
+    it 'points the WABA at this install, per number, when the override is on' do
+      ENV['WHATSAPP_WEBHOOK_OVERRIDE'] = 'true'
+      ENV['BACKEND_URL'] = 'https://crm-b.example.com/'
+      stub = stub_request(:post, subscribe_url)
+             .with(body: { override_callback_uri: 'https://crm-b.example.com/webhooks/whatsapp/%2B5511999990100',
+                           verify_token: 'vt-1' }.to_json)
+             .to_return(status: 200, body: '{"success":true}')
+
+      expect(channel.subscribe).to be(true)
+      expect(stub).to have_been_requested
+    end
+
+    it 'prefers WHATSAPP_WEBHOOK_BASE_URL over BACKEND_URL' do
+      ENV['WHATSAPP_WEBHOOK_OVERRIDE'] = 'true'
+      ENV['BACKEND_URL'] = 'https://browser.example.com'
+      ENV['WHATSAPP_WEBHOOK_BASE_URL'] = 'https://hooks.example.com'
+
+      expect(channel.webhook_override_url).to eq('https://hooks.example.com/webhooks/whatsapp/%2B5511999990100')
+    end
+
+    it 'does not fall back to the app URL when Meta refuses the override' do
+      ENV['WHATSAPP_WEBHOOK_OVERRIDE'] = 'true'
+      ENV['BACKEND_URL'] = 'https://crm-b.example.com'
+      stub_request(:post, subscribe_url).to_return(status: 400, body: '{"error":{"message":"verify failed"}}')
+
+      expect(channel.subscribe).to be(false)
+      expect(a_request(:post, subscribe_url)).to have_been_made.once
+    end
+  end
 end

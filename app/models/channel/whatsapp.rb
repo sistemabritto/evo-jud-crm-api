@@ -230,17 +230,60 @@ class Channel::Whatsapp < ApplicationRecord
     return unless provider_config['waba_id'].present? && provider_config['api_key'].present?
 
     # ref https://developers.facebook.com/docs/whatsapp/business-platform/webhooks#subscription
-    HTTParty.post(
+    # With WHATSAPP_WEBHOOK_OVERRIDE on, the WABA gets its own callback URL
+    # (override_callback_uri), so several CRM installs can share one Meta app:
+    # each install receives only the numbers it connected.
+    # ref https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/override
+    override = webhook_override_params
+    response = HTTParty.post(
       "https://graph.facebook.com/v23.0/#{provider_config['waba_id']}/subscribed_apps",
       headers: {
         'Authorization' => "Bearer #{provider_config['api_key']}",
         'Content-Type' => 'application/json'
-      }
+      },
+      body: override.to_json,
+      timeout: 30
     )
-    Rails.logger.info "WhatsApp subscribed_apps: Successfully subscribed WABA #{provider_config['waba_id']}"
+
+    if response.success?
+      target = override[:override_callback_uri] || 'app callback URL'
+      Rails.logger.info "WhatsApp subscribed_apps: subscribed WABA #{provider_config['waba_id']} -> #{target}"
+    else
+      # No retry without the override: that would send this install's
+      # messages to whichever install owns the app callback URL.
+      Rails.logger.error "WhatsApp subscribed_apps failed for WABA #{provider_config['waba_id']}: " \
+                         "#{response.code} #{response.body}"
+    end
+    response.success?
   rescue StandardError => e
     Rails.logger.error "WhatsApp subscribed_apps error: #{e.inspect}"
     true
+  end
+
+  def webhook_override_enabled?
+    ActiveModel::Type::Boolean.new.cast(ENV.fetch('WHATSAPP_WEBHOOK_OVERRIDE', 'false')) == true
+  end
+
+  # Public URL Meta calls for this number: the per-number route checks the
+  # channel's own webhook_verify_token.
+  def webhook_override_url
+    base = ENV['WHATSAPP_WEBHOOK_BASE_URL'].presence || ENV['BACKEND_URL'].presence
+    return if base.blank? || phone_number.blank?
+
+    "#{base.chomp('/')}/webhooks/whatsapp/#{ERB::Util.url_encode(phone_number)}"
+  end
+
+  def webhook_override_params
+    return {} unless webhook_override_enabled?
+
+    url = webhook_override_url
+    token = provider_config['webhook_verify_token']
+    if url.blank? || token.blank?
+      Rails.logger.error "WhatsApp webhook override on, but URL or verify token missing for #{phone_number}"
+      return {}
+    end
+
+    { override_callback_uri: url, verify_token: token }
   end
 
   def unsubscribe
