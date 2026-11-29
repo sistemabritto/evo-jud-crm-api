@@ -138,4 +138,60 @@ RSpec.describe Public::Leads::CreationService do
       expect(Rails.logger).not_to have_received(:warn).with(/archived pipeline/)
     end
   end
+
+  # A lead that already talks on WhatsApp exists by phone (often without email).
+  describe 'contact that already exists by phone' do
+    let(:phone) { '+5571999990011' }
+
+    it 'reuses the contact, fills a missing email and creates the card' do
+      existing = Contact.create!(name: phone, phone_number: phone)
+
+      result = perform(contact: { name: 'Bruna', email: 'bruna@example.com', phone_number: phone })
+
+      expect(result[:success]).to be(true)
+      expect(result[:contact].id).to eq(existing.id)
+      existing.reload
+      expect(existing.email).to eq('bruna@example.com')
+      expect(existing.name).to eq('Bruna')
+      expect(PipelineItem.where(contact_id: existing.id, pipeline_id: pipeline.id).count).to eq(1)
+    end
+
+    it 'never overwrites an email or name the contact already has' do
+      existing = Contact.create!(name: 'Bruna Souza', email: 'real@example.com', phone_number: phone)
+
+      result = perform(contact: { name: 'Outra', email: 'outra@example.com', phone_number: phone })
+
+      expect(result[:success]).to be(true)
+      existing.reload
+      expect(existing.email).to eq('real@example.com')
+      expect(existing.name).to eq('Bruna Souza')
+    end
+
+    it 'keeps the lead when the email belongs to one contact and the phone to another' do
+      by_email = Contact.create!(name: 'A', email: 'a@example.com')
+      Contact.create!(name: 'B', phone_number: phone)
+
+      result = perform(contact: { name: 'A', email: 'a@example.com', phone_number: phone })
+
+      expect(result[:success]).to be(true)
+      expect(result[:contact].id).to eq(by_email.id)
+      expect(by_email.reload.phone_number).to be_nil
+    end
+
+    it 'updates the open card when the same person submits again' do
+      perform(contact: { name: 'Bruna', email: 'bruna2@example.com', phone_number: phone })
+      contact = Contact.find_by!(email: 'bruna2@example.com')
+
+      second = described_class.new(lead_params: {
+        contact: { name: 'Bruna', email: 'bruna2@example.com', phone_number: phone },
+        deal: { pipeline_id: pipeline.id, stage_id: stage.id },
+        custom_fields: { 'parcela_mensal' => '3000' }
+      }).perform
+
+      expect(second[:success]).to be(true)
+      items = PipelineItem.where(contact_id: contact.id, pipeline_id: pipeline.id)
+      expect(items.count).to eq(1)
+      expect(items.first.custom_fields['parcela_mensal']).to eq('3000')
+    end
+  end
 end
