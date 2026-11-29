@@ -225,7 +225,7 @@ class Public::Leads::CreationService
   def reuse_contact_found_by_phone(contact)
     update_attrs = {}
     update_attrs[:email] = contact_params[:email] if contact.email.blank?
-    if contact_params[:name].present? && (contact.name.blank? || contact.name == contact.phone_number)
+    if contact_params[:name].present? && name_is_placeholder?(contact)
       update_attrs[:name] = contact_params[:name]
     end
     if contact_params[:custom_attributes].present?
@@ -236,6 +236,14 @@ class Public::Leads::CreationService
     contact.update!(update_attrs) if update_attrs.any?
     Rails.logger.info "Public Leads API: Reused existing contact #{contact.id} found by phone"
     contact
+  end
+
+  # WhatsApp contacts often carry the phone itself as the name.
+  def name_is_placeholder?(contact)
+    return true if contact.name.blank?
+
+    name_digits = contact.name.gsub(/\D/, '')
+    name_digits.length >= 8 && contact.name.gsub(/[\d\s+()\-.]/, '').empty?
   end
 
   def phone_owned_by_another?(phone_number, current_contact)
