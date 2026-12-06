@@ -77,6 +77,20 @@ RSpec.describe 'Webhooks Meta token verification', type: :request do
     end
   end
 
+  # Channel#subscribe with WHATSAPP_WEBHOOK_OVERRIDE sends Meta the number
+  # percent-encoded (%2B for +); the route must resolve it to the same channel.
+  describe 'WhatsApp per-number webhook from a per-WABA override URL' do
+    let(:valid_token) { 'wp-override-token' }
+    let(:path) { '/webhooks/whatsapp/%2B551166666666' }
+
+    before do
+      channel = instance_double(Channel::Whatsapp, provider_config: { 'webhook_verify_token' => valid_token })
+      allow(Channel::Whatsapp).to receive(:find_by).with(phone_number: '+551166666666').and_return(channel)
+    end
+
+    it_behaves_like 'echoes the challenge as plain text'
+  end
+
   # The URL a fresh install hands out points at a number that has no channel yet,
   # so this is the request the Meta panel actually makes first.
   describe 'WhatsApp per-number webhook with no channel for the number' do

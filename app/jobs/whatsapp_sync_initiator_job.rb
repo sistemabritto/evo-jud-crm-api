@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 class WhatsappSyncInitiatorJob < ApplicationJob
+  class SubscriptionError < StandardError; end
+
   queue_as :default
 
   def perform(inbox_id)
@@ -32,13 +34,13 @@ class WhatsappSyncInitiatorJob < ApplicationJob
     # Skip phone number registration for business app onboarding
     register_phone_number(channel) unless skip_phone_registration?(channel)
 
-    # Configure webhook subscription
-    configure_webhook_subscription(channel)
+    # The coexistence sync can run only once per number and its events come by
+    # webhook, so never request it before the subscription is confirmed. A raise
+    # lets Sidekiq retry inside Meta's 24 h window.
+    raise SubscriptionError, "WhatsApp subscription failed for #{channel.phone_number}" unless configure_webhook_subscription(channel)
 
-    # Request sync if enabled
-    sync_contacts(channel) if setup_actions.include?('sync_contacts')
-
-    request_conversation_history_sync(channel) if setup_actions.include?('sync_conversations')
+    request_smb_sync(channel, 'smb_app_state_sync') if setup_actions.include?('sync_contacts')
+    request_smb_sync(channel, 'history') if setup_actions.include?('sync_conversations')
 
     Rails.logger.info '[WHATSAPP] WhatsApp Cloud sync initiation completed'
   end
@@ -247,9 +249,15 @@ class WhatsappSyncInitiatorJob < ApplicationJob
       provider_config.dig('setup_actions', 'register_phone_number') == false
   end
 
+  # Channels from Embedded Signup store the token as access_token; channels
+  # created from the inbox form store it only as api_key.
+  def meta_access_token(channel)
+    channel.provider_config['access_token'].presence || channel.provider_config['api_key']
+  end
+
   def register_phone_number(channel)
     phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['business_account_id']
+    access_token = meta_access_token(channel)
 
     Rails.logger.info "[WHATSAPP] Registering phone number for channel #{channel.phone_number}"
 
@@ -273,81 +281,50 @@ class WhatsappSyncInitiatorJob < ApplicationJob
     end
   end
 
+  # Same call the channel makes on create, so a per-WABA callback override
+  # (WHATSAPP_WEBHOOK_OVERRIDE) is kept instead of being reset to the app URL.
+  # The webhook fields are chosen on the app (App Dashboard > WhatsApp >
+  # Configuration): messages, account_update, history, smb_app_state_sync,
+  # smb_message_echoes.
   def configure_webhook_subscription(channel)
-    business_account_id = channel.provider_config['business_account_id']
-    access_token = channel.provider_config['access_token']
-    webhook_fields = %w[messages smb_app_state_sync smb_message_echoes]
+    # Hub mode: the Hub subscribed the WABA and relays the webhooks.
+    return true if MetaBaseUrl.enabled?
 
-    Rails.logger.info "[WHATSAPP] Configuring webhook subscription with fields: #{webhook_fields}"
-
-    response = HTTParty.post(
-      "https://graph.facebook.com/v23.0/#{business_account_id}/subscribed_apps",
-      headers: {
-        'Authorization' => "Bearer #{access_token}",
-        'Content-Type' => 'application/json'
-      },
-      body: {
-        subscribed_fields: webhook_fields
-      }.to_json,
-      timeout: 30
-    )
-
-    if response.success?
-      Rails.logger.info '[WHATSAPP] Webhook subscription configured successfully'
-    else
-      Rails.logger.warn "[WHATSAPP] Webhook subscription failed: #{response.body}"
-    end
+    Rails.logger.info "[WHATSAPP] Subscribing app to WABA #{channel.provider_config['waba_id']}"
+    channel.subscribe
   end
 
-  def sync_contacts(channel)
-    phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['access_token']
+  # Meta accepts each smb_app_data sync_type once per onboarding; remember the
+  # ones already accepted so a retried job does not ask again.
+  def request_smb_sync(channel, sync_type)
+    done = channel.provider_config.dig('smb_sync_requested', sync_type)
+    return Rails.logger.info("[WHATSAPP] #{sync_type} already requested at #{done}") if done.present?
 
-    Rails.logger.info "[WHATSAPP] Requesting contact sync for channel #{channel.phone_number}"
-
+    Rails.logger.info "[WHATSAPP] Requesting #{sync_type} for channel #{channel.phone_number}"
     response = HTTParty.post(
-      "https://graph.facebook.com/v23.0/#{phone_number_id}/smb_app_data",
+      "https://graph.facebook.com/v23.0/#{channel.provider_config['phone_number_id']}/smb_app_data",
       headers: {
-        'Authorization' => "Bearer #{access_token}",
+        'Authorization' => "Bearer #{meta_access_token(channel)}",
         'Content-Type' => 'application/json'
       },
-      body: {
-        messaging_product: 'whatsapp',
-        sync_type: 'smb_app_state_sync'
-      }.to_json,
+      body: { messaging_product: 'whatsapp', sync_type: sync_type }.to_json,
       timeout: 30
     )
 
-    if response.success?
-      Rails.logger.info '[WHATSAPP] Contact sync request sent successfully'
-    else
-      Rails.logger.warn "[WHATSAPP] Contact sync request failed: #{response.body}"
+    unless response.success?
+      Rails.logger.warn "[WHATSAPP] #{sync_type} request failed: #{response.code} #{response.body}"
+      return
     end
+
+    mark_smb_sync_requested(channel, sync_type)
+    Rails.logger.info "[WHATSAPP] #{sync_type} request accepted"
   end
 
-  def request_conversation_history_sync(channel)
-    phone_number_id = channel.provider_config['phone_number_id']
-    access_token = channel.provider_config['access_token']
-
-    Rails.logger.info "[WHATSAPP] Requesting conversation history sync for channel #{channel.phone_number}"
-
-    response = HTTParty.post(
-      "https://graph.facebook.com/v23.0/#{phone_number_id}/smb_app_data",
-      headers: {
-        'Authorization' => "Bearer #{access_token}",
-        'Content-Type' => 'application/json'
-      },
-      body: {
-        messaging_product: 'whatsapp',
-        sync_type: 'history'
-      }.to_json,
-      timeout: 30
-    )
-
-    if response.success?
-      Rails.logger.info '[WHATSAPP] Conversation history sync request sent successfully'
-    else
-      Rails.logger.warn "[WHATSAPP] Conversation history sync request failed: #{response.body}"
-    end
+  # update_columns: no callbacks, so the provider_config change does not
+  # trigger another subscribe.
+  def mark_smb_sync_requested(channel, sync_type)
+    config = channel.provider_config.deep_dup
+    config['smb_sync_requested'] = (config['smb_sync_requested'] || {}).merge(sync_type => Time.current.utc.iso8601)
+    channel.update_columns(provider_config: config)
   end
 end

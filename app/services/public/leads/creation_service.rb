@@ -97,6 +97,13 @@ class Public::Leads::CreationService
     # Try to find existing contact by email
     contact = Contact.find_by(email: contact_params[:email])
 
+    # A lead that already talks to the business on WhatsApp exists by phone,
+    # usually with another or no email. Reuse it instead of refusing the lead.
+    if contact.nil? && contact_params[:phone_number].present?
+      by_phone = Contact.find_by(phone_number: normalize_phone_number(contact_params[:phone_number]))
+      return reuse_contact_found_by_phone(by_phone) if by_phone
+    end
+
     if contact
       # Update contact with new information if provided
       update_attrs = {}
@@ -106,11 +113,14 @@ class Public::Leads::CreationService
       if contact_params[:phone_number].present?
         normalized_phone = normalize_phone_number(contact_params[:phone_number])
         
-        # Only update if phone is different from current
+        # Only update if phone is different from current and not someone else's;
+        # a phone owned by another contact is left alone instead of failing the lead.
         if contact.phone_number != normalized_phone
-          # Validate phone doesn't belong to another contact
-          validate_phone_ownership!(normalized_phone, contact)
-          update_attrs[:phone_number] = normalized_phone
+          if phone_owned_by_another?(normalized_phone, contact)
+            Rails.logger.warn "Public Leads API: phone already belongs to another contact; kept contact #{contact.id} phone"
+          else
+            update_attrs[:phone_number] = normalized_phone
+          end
         end
       end
 
@@ -180,6 +190,15 @@ class Public::Leads::CreationService
     # Add value to custom_fields if provided
     combined_custom_fields['value'] = deal_params[:value] if deal_params[:value].present?
 
+    # One open item per contact per pipeline: a second submission (same person
+    # filling the form again) refreshes the answers on the open card instead of failing.
+    open_item = @pipeline.pipeline_items.find_by(contact_id: @contact.id, completed_at: nil)
+    if open_item
+      open_item.update!(custom_fields: (open_item.custom_fields || {}).merge(combined_custom_fields))
+      Rails.logger.info "Public Leads API: Updated open lead #{open_item.id} for contact #{@contact.id}"
+      return open_item
+    end
+
     # Create pipeline_item directly linked to contact (no conversation needed for leads)
     pipeline_item = @pipeline.pipeline_items.create!(
       contact: @contact,
@@ -200,6 +219,38 @@ class Public::Leads::CreationService
     # No manual publishing needed as Contact and PipelineItem
     # have after_create callbacks that publish events
     Rails.logger.info 'Public Leads API: Events published via model callbacks'
+  end
+
+  # Anonymous path: only fill what the contact does not have yet, never overwrite.
+  def reuse_contact_found_by_phone(contact)
+    update_attrs = {}
+    update_attrs[:email] = contact_params[:email] if contact.email.blank?
+    if contact_params[:name].present? && name_is_placeholder?(contact)
+      update_attrs[:name] = contact_params[:name]
+    end
+    if contact_params[:custom_attributes].present?
+      current = contact.custom_attributes || {}
+      additive = contact_params[:custom_attributes].to_h.reject { |key, _| current[key].present? }
+      update_attrs[:custom_attributes] = current.merge(additive) if additive.any?
+    end
+    contact.update!(update_attrs) if update_attrs.any?
+    Rails.logger.info "Public Leads API: Reused existing contact #{contact.id} found by phone"
+    contact
+  end
+
+  # WhatsApp contacts often carry the phone itself as the name.
+  def name_is_placeholder?(contact)
+    return true if contact.name.blank?
+
+    name_digits = contact.name.gsub(/\D/, '')
+    name_digits.length >= 8 && contact.name.gsub(/[\d\s+()\-.]/, '').empty?
+  end
+
+  def phone_owned_by_another?(phone_number, current_contact)
+    return false if phone_number.blank?
+
+    existing = Contact.find_by(phone_number: phone_number)
+    existing.present? && existing != current_contact
   end
 
   def validate_phone_ownership!(phone_number, current_contact)

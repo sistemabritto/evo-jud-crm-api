@@ -49,7 +49,6 @@ class WhatsappSyncListener < BaseListener
                    end
 
     Rails.logger.info "[WHATSAPP_SYNC_LISTENER] Sync enabled check for #{channel.provider}: #{sync_enabled}"
-    Rails.logger.info "[WHATSAPP_SYNC_LISTENER] Provider config: #{provider_config.inspect}"
 
     sync_enabled
   end
