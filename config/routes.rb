@@ -734,6 +734,7 @@ Rails.application.routes.draw do
         # Anonymous lead-capture forms (B14.01): resolved by public slug, no API key.
         get  'forms/:slug',             to: 'forms#show'
         post 'forms/:slug/submissions', to: 'forms#create'
+        post 'cal-bookings', to: 'cal_bookings#create'
 
         # Anonymous public chat page (B14.03): resolved by slug, returns website_token.
         get 'chat_pages/:slug', to: 'chat_pages#show'
